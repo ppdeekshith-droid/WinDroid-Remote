@@ -69,8 +69,10 @@ class WebRtcClient(
             }
             transceiver.setCodecPreferences(h264Preferences)
             onState("Creating offer")
+            android.util.Log.i("WinDroidWebRtc", "Creating offer with H.264 preferences count=${h264Preferences.size}...")
             peerConnection!!.createOffer(offerObserver, MediaConstraints())
         } catch (error: Exception) {
+            android.util.Log.e("WinDroidWebRtc", "WebRTC initialization failed", error)
             fail("WebRTC initialization failed: ${error.message ?: "unknown error"}")
         }
     }
@@ -127,6 +129,7 @@ class WebRtcClient(
     }
 
     private fun fail(reason: String) {
+        android.util.Log.e("WinDroidWebRtc", "FAIL called with reason: $reason")
         if (!closed.compareAndSet(false, true)) return
         releaseResources()
         onFailure(reason)
@@ -144,36 +147,53 @@ class WebRtcClient(
     }
 
     private fun setRemoteDescription(type: SessionDescription.Type, sdp: String) {
+        val normalized = sdp.replace("\r\n", "\n").replace("\r", "\n")
+            .split("\n")
+            .filter { it.isNotBlank() }
+            .joinToString("\r\n", postfix = "\r\n")
+        android.util.Log.i("WinDroidWebRtc", "setRemoteDescription type=$type sdpLength=${normalized.length}")
         val pc = peerConnection ?: return
         pc.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
+                android.util.Log.i("WinDroidWebRtc", "setRemoteDescription succeeded")
                 synchronized(pendingCandidates) {
                     remoteDescriptionSet = true
                     pendingCandidates.forEach(pc::addIceCandidate)
                     pendingCandidates.clear()
                 }
             }
-            override fun onSetFailure(error: String?) = fail("Remote SDP rejected: $error")
+            override fun onSetFailure(error: String?) {
+                android.util.Log.e("WinDroidWebRtc", "setRemoteDescription failed: $error")
+                fail("Remote SDP rejected: $error")
+            }
             override fun onCreateSuccess(description: SessionDescription?) = Unit
             override fun onCreateFailure(error: String?) = fail("Remote SDP failure: $error")
-        }, SessionDescription(type, sdp))
+        }, SessionDescription(type, normalized))
     }
 
     private val offerObserver = object : SdpObserver {
         override fun onCreateSuccess(description: SessionDescription) {
+            android.util.Log.i("WinDroidWebRtc", "Offer created successfully, setting local description...")
             peerConnection?.setLocalDescription(object : SdpObserver {
                 override fun onSetSuccess() {
+                    android.util.Log.i("WinDroidWebRtc", "Local description set successfully, sending offer via signaling...")
                     if (!signaling.send(JSONObject().put("type", "offer").put("sdp", description.description))) {
                         fail("Signaling connection closed while sending the SDP offer")
                     } else onState("Waiting for host answer")
                 }
-                override fun onSetFailure(error: String?) = fail("Local SDP failed: $error")
+                override fun onSetFailure(error: String?) {
+                    android.util.Log.e("WinDroidWebRtc", "setLocalDescription failed: $error")
+                    fail("Local SDP failed: $error")
+                }
                 override fun onCreateSuccess(description: SessionDescription?) = Unit
                 override fun onCreateFailure(error: String?) = fail("Offer failed: $error")
             }, description)
         }
         override fun onSetSuccess() = Unit
-        override fun onCreateFailure(error: String?) = fail("Offer failed: $error")
+        override fun onCreateFailure(error: String?) {
+            android.util.Log.e("WinDroidWebRtc", "createOffer failed: $error")
+            fail("Offer failed: $error")
+        }
         override fun onSetFailure(error: String?) = fail("Local SDP failed: $error")
     }
 

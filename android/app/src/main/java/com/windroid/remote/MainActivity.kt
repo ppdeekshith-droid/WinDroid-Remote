@@ -92,10 +92,10 @@ private fun ConnectionScreen(
     onConnect: (String, String, String, String) -> Unit,
     onDisconnect: () -> Unit,
 ) {
-    var signalingUrl by androidx.compose.runtime.remember { mutableStateOf("") }
+    var signalingUrl by androidx.compose.runtime.remember { mutableStateOf("https://192.168.31.99:8765") }
     var deviceId by androidx.compose.runtime.remember { mutableStateOf("android-viewer") }
     var sharedSecret by androidx.compose.runtime.remember { mutableStateOf("") }
-    var hostId by androidx.compose.runtime.remember { mutableStateOf("") }
+    var hostId by androidx.compose.runtime.remember { mutableStateOf("windows-host") }
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),

@@ -74,7 +74,9 @@ class ConnectionRepository(
     }
 
     private fun handleSignal(message: JSONObject) {
-        when (message.optString("type")) {
+        val type = message.optString("type")
+        android.util.Log.i("WinDroidWebRtc", "handleSignal: type=$type message=$message")
+        when (type) {
             "session.pending" -> onState("Waiting for Windows approval")
             "session.approved" -> {
                 onState("Approved — connecting")
@@ -139,6 +141,7 @@ class ConnectionRepository(
 
     @Synchronized
     private fun endSession(reason: String) {
+        android.util.Log.w("WinDroidWebRtc", "endSession called with reason: $reason")
         if (sessionId == null && signaling == null && webRtc == null &&
             statsTask == null && heartbeatTask == null) return
         statsTask?.cancel(false)

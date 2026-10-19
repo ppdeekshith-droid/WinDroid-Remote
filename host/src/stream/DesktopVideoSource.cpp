@@ -15,6 +15,7 @@ std::unique_ptr<DesktopVideoSource> DesktopVideoSource::create(
     auto result = std::unique_ptr<DesktopVideoSource>(new DesktopVideoSource(source));
     result->track_ = factory->CreateVideoTrack(source, "windroid-desktop-video");
     if (!result->track_) throw std::runtime_error("WebRTC video track could not be created");
+    result->track_->set_enabled(true);
     return result;
 }
 

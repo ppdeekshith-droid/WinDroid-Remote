@@ -344,11 +344,14 @@ void SignalingClient::processControlMessage(const QJsonObject& message) {
         const auto session_id = message.value("session_id").toString().toStdString();
         if (session_id.empty()) return;
         if (stopping_) return;
+        std::shared_ptr<WebSocket> old_media;
         {
             std::lock_guard guard(mutex_);
-            if (!active_session_.empty()) return;
+            if (active_session_ == session_id) return;
+            old_media = media_socket_;
             active_session_ = session_id;
         }
+        if (old_media) old_media->close();
         setError(QStringLiteral("Host approval accepted; starting WebRTC media connection"));
         std::lock_guard thread_guard(thread_mutex_);
         if (media_thread_.joinable()) media_thread_.join();

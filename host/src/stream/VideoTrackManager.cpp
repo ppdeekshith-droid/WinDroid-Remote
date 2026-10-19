@@ -3,6 +3,8 @@
 #include <cctype>
 #include <stdexcept>
 #include <vector>
+#include <rtc_rtp_parameters.h>
+#include <rtc_rtp_transceiver.h>
 
 namespace windroid {
 void VideoTrackManager::addH264Track(
@@ -26,6 +28,7 @@ void VideoTrackManager::addH264Track(
     libwebrtc::vector<libwebrtc::scoped_refptr<libwebrtc::RTCRtpCodecCapability>> codec_preferences(h264);
     auto transceiver = peer->AddTransceiver(source->track());
     if (!transceiver) throw std::runtime_error("WebRTC video transceiver creation failed");
+    transceiver->SetDirectionWithError(libwebrtc::RTCRtpTransceiverDirection::kSendOnly);
     transceiver->SetCodecPreferences(std::move(codec_preferences));
 }
 } // namespace windroid

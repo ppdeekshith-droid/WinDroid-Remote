@@ -4,25 +4,74 @@
 #include <libwebrtc.h>
 #include <rtc_mediaconstraints.h>
 #include <rtc_session_description.h>
+#include <rtc_rtp_transceiver.h>
+#include <rtc_rtp_sender.h>
 
 #include <stdexcept>
 #include <utility>
+#include <cstdio>
+#include <fstream>
+#include <windows.h>
 
 namespace windroid {
+namespace {
+void logDebug(const char* label, const char* msg = nullptr) {
+    char buf[2048];
+    snprintf(buf, sizeof(buf), "[WebRTC-Host %s] %s\n", label, msg ? msg : "");
+    OutputDebugStringA(buf);
+    FILE* f = fopen("webrtc_debug.log", "a");
+    if (f) { fputs(buf, f); fclose(f); }
+}
+
+std::string normalizeSdp(const std::string& input) {
+    std::string result;
+    result.reserve(input.size() + 64);
+    std::string line;
+    for (char c : input) {
+        if (c == '\r') continue;
+        if (c == '\n') {
+            if (!line.empty()) {
+                result += line;
+                result += "\r\n";
+                line.clear();
+            }
+        } else {
+            line += c;
+        }
+    }
+    if (!line.empty()) {
+        result += line;
+        result += "\r\n";
+    }
+    return result;
+}
+}
+
 class WebRtcPeerManager::Observer final : public libwebrtc::RTCPeerConnectionObserver {
 public:
     explicit Observer(std::weak_ptr<WebRtcPeerManager> owner) : owner_(std::move(owner)) {}
 
     void OnSignalingState(libwebrtc::RTCSignalingState) override {}
     void OnPeerConnectionState(libwebrtc::RTCPeerConnectionState state) override {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "state=%d", static_cast<int>(state));
+        logDebug("OnPeerConnectionState", buf);
         const auto owner = owner_.lock();
         if (!owner) return;
         std::function<void(libwebrtc::RTCPeerConnectionState)> callback;
         { std::lock_guard guard(owner->mutex_); callback = owner->callbacks_.peer_state; }
         if (callback) callback(state);
     }
-    void OnIceGatheringState(libwebrtc::RTCIceGatheringState) override {}
-    void OnIceConnectionState(libwebrtc::RTCIceConnectionState) override {}
+    void OnIceGatheringState(libwebrtc::RTCIceGatheringState state) override {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "state=%d", static_cast<int>(state));
+        logDebug("OnIceGatheringState", buf);
+    }
+    void OnIceConnectionState(libwebrtc::RTCIceConnectionState state) override {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "state=%d", static_cast<int>(state));
+        logDebug("OnIceConnectionState", buf);
+    }
     void OnIceCandidate(libwebrtc::scoped_refptr<libwebrtc::RTCIceCandidate> candidate) override {
         if (!candidate) return;
         const auto owner = owner_.lock();
@@ -89,6 +138,8 @@ void WebRtcPeerManager::start(Callbacks callbacks) {
 }
 
 void WebRtcPeerManager::acceptOffer(const std::string& sdp) {
+    const auto normalized = normalizeSdp(sdp);
+    logDebug("acceptOffer normalized SDP", normalized.c_str());
     const auto self = shared_from_this();
     libwebrtc::scoped_refptr<libwebrtc::RTCPeerConnection> peer;
     {
@@ -96,8 +147,9 @@ void WebRtcPeerManager::acceptOffer(const std::string& sdp) {
         if (closed_ || !peer_) throw std::logic_error("WebRTC peer is not active");
         peer = peer_;
     }
-    peer->SetRemoteDescription(sdp, "offer",
+    peer->SetRemoteDescription(normalized, "offer",
         [self, peer] {
+            logDebug("SetRemoteDescription", "SUCCESS");
             std::vector<PendingCandidate> pending;
             {
                 std::lock_guard guard(self->mutex_);
@@ -110,6 +162,7 @@ void WebRtcPeerManager::acceptOffer(const std::string& sdp) {
             self->createAnswer();
         },
         [self](const char* error) {
+            logDebug("SetRemoteDescription ERROR", error);
             std::function<void(libwebrtc::RTCPeerConnectionState)> callback;
             { std::lock_guard guard(self->mutex_); callback = self->callbacks_.peer_state; }
             if (callback) callback(libwebrtc::RTCPeerConnectionStateFailed);
@@ -118,36 +171,78 @@ void WebRtcPeerManager::acceptOffer(const std::string& sdp) {
 }
 
 void WebRtcPeerManager::createAnswer() {
+    logDebug("createAnswer", "ENTER");
     const auto self = shared_from_this();
     libwebrtc::scoped_refptr<libwebrtc::RTCPeerConnection> peer;
+    libwebrtc::scoped_refptr<libwebrtc::RTCVideoTrack> track;
     {
         std::lock_guard guard(mutex_);
         if (closed_ || !peer_) return;
         peer = peer_;
+        if (source_) track = source_->track();
+    }
+    auto transceivers = peer->transceivers();
+    logDebug("createAnswer transceivers count", std::to_string(transceivers.size()).c_str());
+    for (size_t i = 0; i < transceivers.size(); ++i) {
+        auto t = transceivers[i];
+        std::string info = "transceiver[" + std::to_string(i) + "] mid=" + t->mid().std_string() +
+            " dir=" + std::to_string(static_cast<int>(t->direction())) +
+            " current_dir=" + std::to_string(static_cast<int>(t->current_direction())) +
+            " has_sender=" + std::to_string(t->sender() != nullptr) +
+            " has_track=" + std::to_string(t->sender() && t->sender()->track() != nullptr);
+        logDebug("transceiver info", info.c_str());
+        if (t->direction() != libwebrtc::RTCRtpTransceiverDirection::kSendOnly) {
+            auto err = t->SetDirectionWithError(libwebrtc::RTCRtpTransceiverDirection::kSendOnly);
+            logDebug("SetDirectionWithError result", err.std_string().c_str());
+        }
+        if (track && t->sender() && !t->sender()->track()) {
+            bool s = t->sender()->set_track(track);
+            logDebug("sender set_track result", s ? "true" : "false");
+        }
     }
     peer->CreateAnswer(
         [self, peer](const libwebrtc::string sdp, const libwebrtc::string type) {
-            peer->SetLocalDescription(sdp, type,
+            libwebrtc::string sdp_to_set = sdp;
+            std::string raw = sdp.std_string();
+            // If answer is inactive, ensure sendonly is negotiated
+            auto inactive_pos = raw.find("a=inactive");
+            if (inactive_pos != std::string::npos) {
+                raw.replace(inactive_pos, 10, "a=sendonly");
+                sdp_to_set = raw;
+                logDebug("Munged local answer from a=inactive to a=sendonly");
+            }
+            peer->SetLocalDescription(sdp_to_set, type,
                 [self, peer] {
                     peer->GetLocalDescription(
                         [self](const char* local_sdp, const char*) {
                             std::function<void(const std::string&)> callback;
                             { std::lock_guard guard(self->mutex_); callback = self->callbacks_.answer; }
-                            if (callback) callback(local_sdp ? std::string(local_sdp) : std::string{});
+                            if (callback) {
+                                auto normalized = local_sdp ? normalizeSdp(local_sdp) : std::string{};
+                                auto inact = normalized.find("a=inactive");
+                                if (inact != std::string::npos) {
+                                    normalized.replace(inact, 10, "a=sendonly");
+                                }
+                                logDebug("GetLocalDescription normalized Answer SDP", normalized.c_str());
+                                callback(normalized);
+                            }
                         },
-                        [self](const char*) {
+                        [self](const char* err) {
+                            logDebug("GetLocalDescription ERROR", err);
                             std::function<void(libwebrtc::RTCPeerConnectionState)> callback;
                             { std::lock_guard guard(self->mutex_); callback = self->callbacks_.peer_state; }
                             if (callback) callback(libwebrtc::RTCPeerConnectionStateFailed);
                         });
                 },
-                [self](const char*) {
+                [self](const char* err) {
+                    logDebug("SetLocalDescription ERROR", err);
                     std::function<void(libwebrtc::RTCPeerConnectionState)> callback;
                     { std::lock_guard guard(self->mutex_); callback = self->callbacks_.peer_state; }
                     if (callback) callback(libwebrtc::RTCPeerConnectionStateFailed);
                 });
         },
-        [self](const char*) {
+        [self](const char* err) {
+            logDebug("CreateAnswer ERROR", err);
             std::function<void(libwebrtc::RTCPeerConnectionState)> callback;
             { std::lock_guard guard(self->mutex_); callback = self->callbacks_.peer_state; }
             if (callback) callback(libwebrtc::RTCPeerConnectionStateFailed);
