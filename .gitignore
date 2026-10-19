@@ -1,0 +1,25 @@
+out/
+build/
+.gradle/
+local.properties
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/
+**/build/
+**/.gradle/
+
+# Secrets, TLS keys, and certificates
+*.key
+*.pem
+*.pfx
+*.pkcs12
+*.secret
+tls/
+certs/
+!android/app/src/debug/res/raw/windroid_test_ca.cer
+
+# Logs and runtime artifacts
+*.log
+device_logs/
+test_reports/
