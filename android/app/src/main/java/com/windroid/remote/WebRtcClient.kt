@@ -188,31 +188,38 @@ class WebRtcClient(
     }
 
     fun pollStats() {
-        peerConnection?.getStats { report ->
-            var packetsLost = 0L
-            var roundTripMs: Double? = null
-            var framesRx = 0L
-            var framesDec = 0L
-            var framesDrop = 0L
-            var decoder: String? = null
-            report.statsMap.values.forEach { stat ->
-                val values = stat.members
-                if (stat.type == "inbound-rtp" && values["kind"] == "video") {
-                    packetsLost += (values["packetsLost"] as? Number)?.toLong() ?: 0L
-                    framesRx = (values["framesReceived"] as? Number)?.toLong() ?: framesRx
-                    framesDec = (values["framesDecoded"] as? Number)?.toLong() ?: framesDec
-                    framesDrop = (values["framesDropped"] as? Number)?.toLong() ?: framesDrop
-                    decoder = values["decoderImplementation"] as? String ?: decoder
-                }
-                if (stat.type == "candidate-pair" && values["state"] == "succeeded" && values["nominated"] == true) {
-                    roundTripMs = (values["currentRoundTripTime"] as? Number)?.toDouble()?.times(1000.0)
-                }
+        if (closed.get()) return
+        val pc = peerConnection ?: return
+        try {
+            pc.getStats { report ->
+                if (closed.get()) return@getStats
+                try {
+                    var packetsLost = 0L
+                    var roundTripMs: Double? = null
+                    var framesRx = 0L
+                    var framesDec = 0L
+                    var framesDrop = 0L
+                    var decoder: String? = null
+                    report.statsMap.values.forEach { stat ->
+                        val values = stat.members
+                        if (stat.type == "inbound-rtp" && values["kind"] == "video") {
+                            packetsLost += (values["packetsLost"] as? Number)?.toLong() ?: 0L
+                            framesRx = (values["framesReceived"] as? Number)?.toLong() ?: framesRx
+                            framesDec = (values["framesDecoded"] as? Number)?.toLong() ?: framesDec
+                            framesDrop = (values["framesDropped"] as? Number)?.toLong() ?: framesDrop
+                            decoder = values["decoderImplementation"] as? String ?: decoder
+                        }
+                        if (stat.type == "candidate-pair" && values["state"] == "succeeded" && values["nominated"] == true) {
+                            roundTripMs = (values["currentRoundTripTime"] as? Number)?.toDouble()?.times(1000.0)
+                        }
+                    }
+                    onNetworkStats(packetsLost, roundTripMs)
+                    val trackEnabled = try { remoteVideoTrack?.enabled() ?: false } catch (_: Exception) { false }
+                    val iceState = try { peerConnection?.iceConnectionState()?.name ?: "None" } catch (_: Exception) { "None" }
+                    onDetailedStats(framesRx, framesDec, framesDrop, decoder, trackEnabled, iceState, candidateType)
+                } catch (_: Exception) {}
             }
-            onNetworkStats(packetsLost, roundTripMs)
-            val trackEnabled = remoteVideoTrack?.enabled() ?: false
-            val iceState = peerConnection?.iceConnectionState()?.name ?: "None"
-            onDetailedStats(framesRx, framesDec, framesDrop, decoder, trackEnabled, iceState, candidateType)
-        }
+        } catch (_: Exception) {}
     }
 
     fun close() {
@@ -351,11 +358,11 @@ class WebRtcClient(
                 PeerConnection.IceConnectionState.CHECKING -> onState("Connecting")
                 PeerConnection.IceConnectionState.DISCONNECTED -> {
                     onState("Connection interrupted — Attempting reconnect")
-                    peerConnection?.restartIce()
+                    if (!closed.get()) peerConnection?.restartIce()
                 }
                 PeerConnection.IceConnectionState.FAILED -> {
                     onState("Reconnecting via ICE relay...")
-                    peerConnection?.restartIce()
+                    if (!closed.get()) peerConnection?.restartIce()
                 }
                 PeerConnection.IceConnectionState.CLOSED -> onState("Disconnected")
                 else -> onState(state.name)
@@ -400,12 +407,12 @@ class WebRtcClient(
         android.util.Log.i("WinDroidWebRtc", "attachVideo: trackId=${track.id()} state=${track.state()} enabled=${track.enabled()}")
         if (remoteVideoTrack == track) return
         android.util.Log.i("WinDroidWebRtc", "Attaching new remote video track: ${track.id()}")
-        remoteVideoTrack?.removeSink(renderer)
-        remoteVideoTrack?.removeSink(renderer.view)
+        try {
+            remoteVideoTrack?.removeSink(renderer)
+        } catch (_: Exception) {}
         remoteVideoTrack = track
         track.setEnabled(true)
         track.addSink(renderer)
-        track.addSink(renderer.view)
         onState("Receiving video")
     }
 }

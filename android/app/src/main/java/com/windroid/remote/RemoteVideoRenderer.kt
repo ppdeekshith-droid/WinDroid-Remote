@@ -10,6 +10,7 @@ import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "WinDroidRenderer"
 
@@ -23,6 +24,7 @@ class RemoteVideoRenderer(
 
     @Volatile
     private var isInitialized = false
+    private val isReleasing = AtomicBoolean(false)
 
     private var framesReceivedCount = 0L
     private var framesRenderedCount = 0L
@@ -70,37 +72,49 @@ class RemoteVideoRenderer(
         }
     }
 
-    @Synchronized
     override fun onFrame(frame: VideoFrame) {
+        if (!isInitialized || isReleasing.get()) return
         val now = SystemClock.elapsedRealtime()
-        framesReceivedCount += 1
-        intervalFrames += 1
-        lastFrameAtMs = now
-
-        val fw = frame.buffer.width
-        val fh = frame.buffer.height
-
-        if (firstFrameReceivedAtMs == 0L) {
-            firstFrameReceivedAtMs = now
-            currentWidth = fw
-            currentHeight = fh
+        val fw: Int
+        val fh: Int
+        var notifyFirst = false
+        var notifyInterval = false
+        var fpsSnapshot = 0.0
+        synchronized(this) {
+            framesReceivedCount += 1
+            intervalFrames += 1
+            lastFrameAtMs = now
+            fw = frame.buffer.width
+            fh = frame.buffer.height
+            if (firstFrameReceivedAtMs == 0L) {
+                firstFrameReceivedAtMs = now
+                currentWidth = fw
+                currentHeight = fh
+                notifyFirst = true
+            }
+            if (now - intervalStartMs >= 1000) {
+                val elapsedSec = (now - intervalStartMs) / 1000.0
+                currentFps = intervalFrames / elapsedSec
+                currentWidth = fw
+                currentHeight = fh
+                fpsSnapshot = currentFps
+                intervalFrames = 0
+                intervalStartMs = now
+                notifyInterval = true
+            }
+        }
+        if (notifyFirst) {
             Log.i(TAG, "First video frame received: ${fw}x${fh} at ${now}ms")
-            // Immediately notify first resolution without waiting for the 1-second interval
             onFrame(fw, fh, 0.0)
+        } else if (notifyInterval) {
+            onFrame(fw, fh, fpsSnapshot)
         }
-
-        if (now - intervalStartMs >= 1000) {
-            val elapsedSec = (now - intervalStartMs) / 1000.0
-            currentFps = intervalFrames / elapsedSec
-            currentWidth = fw
-            currentHeight = fh
-            onFrame(fw, fh, currentFps)
-            intervalFrames = 0
-            intervalStartMs = now
-        }
-
-        if (isInitialized) {
-            view.onFrame(frame)
+        if (isInitialized && !isReleasing.get()) {
+            try {
+                view.onFrame(frame)
+            } catch (e: Exception) {
+                Log.w(TAG, "view.onFrame ignored during release/state change: ${e.message}")
+            }
         }
     }
 
@@ -146,25 +160,28 @@ class RemoteVideoRenderer(
     fun surfaceState(): String = currentSurfaceState
     fun renderedFps(): Double = synchronized(this) { currentFps }
 
-    @Synchronized
     fun clear() {
         Log.i(TAG, "Clearing video surface")
-        if (isInitialized) {
-            view.clearImage()
+        if (isInitialized && !isReleasing.get()) {
+            try {
+                view.clearImage()
+            } catch (_: Exception) {}
         }
-        intervalFrames = 0
-        lastFrameAtMs = 0L
-        intervalStartMs = SystemClock.elapsedRealtime()
+        synchronized(this) {
+            intervalFrames = 0
+            lastFrameAtMs = 0L
+            intervalStartMs = SystemClock.elapsedRealtime()
+        }
     }
 
-    @Synchronized
     fun release() {
+        if (!isReleasing.compareAndSet(false, true)) return
         if (!isInitialized) return
+        isInitialized = false
         Log.i(TAG, "Releasing SurfaceViewRenderer")
         try {
             view.holder.removeCallback(this)
             view.release()
-            isInitialized = false
             currentSurfaceState = "Released"
         } catch (e: Exception) {
             Log.e(TAG, "Error releasing SurfaceViewRenderer", e)

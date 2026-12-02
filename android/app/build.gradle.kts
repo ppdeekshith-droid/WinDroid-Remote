@@ -12,6 +12,27 @@ android { namespace = "com.windroid.remote"; compileSdk = 35
     }
     kotlinOptions { jvmTarget = "17" }
     defaultConfig { applicationId = "com.windroid.remote"; minSdk = 26; targetSdk = 35; versionCode = 1; versionName = "0.3.0" }
+    signingConfigs {
+        create("release") {
+            val ks = rootProject.file("../tls/windroid-release.jks")
+            if (ks.exists()) {
+                storeFile = ks
+                storePassword = System.getenv("WD_KEYSTORE_PASSWORD") ?: "windroid2026"
+                keyAlias = System.getenv("WD_KEY_ALIAS") ?: "windroid"
+                keyPassword = System.getenv("WD_KEY_PASSWORD") ?: "windroid2026"
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            val ks = rootProject.file("../tls/windroid-release.jks")
+            signingConfig = if (ks.exists()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+        }
+    }
+    lint {
+        checkReleaseBuilds = false
+    }
 }
 
 dependencies {

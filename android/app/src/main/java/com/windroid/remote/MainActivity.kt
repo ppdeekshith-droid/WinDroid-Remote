@@ -9,6 +9,7 @@ import android.util.Log
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -144,6 +145,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
             MaterialTheme {
+                BackHandler(enabled = isFullScreenRemote) {
+                    isFullScreenRemote = false
+                    isControlAuthorized = false
+                    repository.disconnect()
+                }
                 if (isFullScreenRemote) {
                     RemoteDesktopScreen(
                         status = status,
