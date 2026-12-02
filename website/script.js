@@ -44,4 +44,12 @@
     .catch(() => {
       // Keep static fallback metadata when offline or before first release upload.
     });
+
+  // Activate Google AdSense slot once a real ca-pub ID is configured
+  const adIns = document.querySelector('.ad-slot');
+  const adPlaceholder = document.querySelector('.ad-placeholder');
+  if (adIns && adIns.dataset.adClient && !adIns.dataset.adClient.includes('XXXX')) {
+    if (adPlaceholder) adPlaceholder.style.display = 'none';
+    (window.adsbygoogle = window.adsbygoogle || []).push({});
+  }
 })();
