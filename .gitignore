@@ -20,6 +20,11 @@ certs/
 !android/app/src/debug/res/raw/windroid_test_ca.cer
 
 # Logs and runtime artifacts
-*.log
+/*.log
 device_logs/
 test_reports/
+/*.xml
+/*.png
+.yt/
+tools/cloudflared.exe
+

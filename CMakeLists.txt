@@ -22,10 +22,23 @@ if(WIN32)
   target_compile_definitions(windroid_capture PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
   target_compile_options(windroid_capture PRIVATE /W4 /permissive- /EHsc)
   target_link_libraries(windroid_capture PUBLIC d3d11 dxgi windowsapp user32)
+
+  add_library(windroid_input STATIC
+    host/src/input/CoordinateMapper.cpp
+    host/src/input/MouseController.cpp
+    host/src/input/KeyboardController.cpp
+    host/src/input/InputValidator.cpp
+    host/src/input/InputSessionManager.cpp
+    host/src/input/InputController.cpp
+  )
+  target_include_directories(windroid_input PUBLIC host/src shared/cpp)
+  target_compile_definitions(windroid_input PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  target_compile_options(windroid_input PRIVATE /W4 /permissive- /EHsc)
+  target_link_libraries(windroid_input PUBLIC user32)
 endif()
 
 if(WD_BUILD_HOST)
-  find_package(Qt6 6.8.0 EXACT REQUIRED COMPONENTS Core Widgets)
+  find_package(Qt6 6.8.0 EXACT REQUIRED COMPONENTS Core Widgets Network)
   if(WIN32 AND WD_ENABLE_WEBRTC)
     if(NOT WD_WEBRTC_ROOT)
       include(FetchContent)
@@ -67,8 +80,15 @@ if(WD_BUILD_HOST)
       host/src/host_window.h
       host/src/ui/CapturePreviewWidget.cpp
       host/src/ui/CapturePreviewWidget.h
+      host/src/update/UpdateChecker.cpp
+      host/src/update/UpdateChecker.h
+      $<$<PLATFORM_ID:Windows>:host/resources/windroid.rc>
     )
-    target_link_libraries(windroid-host PRIVATE Qt6::Core Qt6::Widgets windroid_protocol windroid_capture Wtsapi32 Psapi)
+    qt_add_resources(windroid-host "app_resources"
+      PREFIX "/"
+      FILES host/resources/windroid.png
+    )
+    target_link_libraries(windroid-host PRIVATE Qt6::Core Qt6::Widgets Qt6::Network windroid_protocol windroid_capture windroid_input Wtsapi32 Psapi)
     if(WIN32 AND WD_ENABLE_WEBRTC)
       target_sources(windroid-host PRIVATE
         host/src/stream/CapturedFrameAdapter.cpp
@@ -85,6 +105,9 @@ if(WD_BUILD_HOST)
       )
     endif()
     target_compile_definitions(windroid-host PRIVATE QT_NO_KEYWORDS)
+    if(MSVC)
+      target_compile_options(windroid-host PRIVATE /openmp)
+    endif()
     if(WIN32)
       find_program(WD_WINDEPLOYQT_EXECUTABLE
         NAMES windeployqt
@@ -93,7 +116,7 @@ if(WD_BUILD_HOST)
       )
       add_custom_command(TARGET windroid-host POST_BUILD
         COMMAND "${WD_WINDEPLOYQT_EXECUTABLE}"
-          "$<$<CONFIG:Debug>:--debug>"
+          $<IF:$<CONFIG:Debug>,--debug,--release>
           --no-translations
           "$<TARGET_FILE:windroid-host>"
         COMMENT "Deploying Qt runtime dependencies for windroid-host"
@@ -114,6 +137,14 @@ if(WD_BUILD_TESTS)
     add_executable(capture_tests tests/cpp/capture_tests.cpp)
     target_link_libraries(capture_tests PRIVATE windroid_capture)
     add_test(NAME capture_unit COMMAND capture_tests)
+
+    add_executable(input_tests tests/cpp/input_tests.cpp)
+    target_link_libraries(input_tests PRIVATE windroid_input windroid_capture)
+    add_test(NAME input_tests COMMAND input_tests)
+
+    add_executable(video_test_pattern WIN32 tests/cpp/video_test_pattern.cpp)
+    target_link_libraries(video_test_pattern PRIVATE user32 gdi32)
+
     add_executable(capture_integration_tests tests/cpp/capture_integration_tests.cpp)
     target_link_libraries(capture_integration_tests PRIVATE windroid_capture)
     add_test(NAME capture_integration COMMAND capture_integration_tests)
@@ -132,6 +163,9 @@ if(WD_BUILD_TESTS)
         host/src/stream/CapturedFrameAdapter.cpp
       )
       target_link_libraries(webrtc_frame_adapter_tests PRIVATE windroid_capture windroid_webrtc)
+      if(MSVC)
+        target_compile_options(webrtc_frame_adapter_tests PRIVATE /openmp)
+      endif()
       add_test(NAME webrtc_frame_adapter COMMAND webrtc_frame_adapter_tests)
       set_tests_properties(webrtc_frame_adapter PROPERTIES TIMEOUT 30)
       add_custom_command(TARGET webrtc_dependency_smoke POST_BUILD

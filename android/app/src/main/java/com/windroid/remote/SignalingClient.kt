@@ -92,15 +92,118 @@ class SignalingClient(
         })
     }
 
+    data class IceServerSpec(
+        val urls: List<String>,
+        val username: String? = null,
+        val credential: String? = null,
+    )
+
+    data class JoinResult(
+        val sessionId: String,
+        val authToken: String? = null,
+        val iceServers: List<IceServerSpec> = emptyList(),
+    )
+
+    private fun parseIceServers(json: JSONObject): List<IceServerSpec> {
+        val result = mutableListOf<IceServerSpec>()
+        val array = json.optJSONArray("ice_servers") ?: return result
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val urlsArray = obj.optJSONArray("urls")
+            val urls = mutableListOf<String>()
+            if (urlsArray != null) {
+                for (j in 0 until urlsArray.length()) {
+                    val u = urlsArray.optString(j)
+                    if (u.isNotBlank()) urls.add(u)
+                }
+            }
+            val user = obj.optString("username", "").takeIf { it.isNotBlank() }
+            val cred = obj.optString("credential", "").takeIf { it.isNotBlank() }
+            if (urls.isNotEmpty()) {
+                result.add(IceServerSpec(urls, user, cred))
+            }
+        }
+        return result
+    }
+
+    fun joinWithPin(
+        hostId: String,
+        pin: String,
+        deviceId: String = "mobile-viewer",
+        deviceName: String = "Android Device",
+        callback: (Result<JoinResult>) -> Unit,
+    ) {
+        val url = "$base/v1/join"
+        val body = JSONObject()
+            .put("host_id", hostId)
+            .put("pin", pin)
+            .put("device_id", deviceId)
+            .put("device_name", deviceName)
+            .toString()
+        executeJoin(url, body, callback)
+    }
+
+    fun joinWithToken(
+        hostId: String,
+        authToken: String,
+        deviceId: String = "mobile-viewer",
+        deviceName: String = "Android Device",
+        callback: (Result<JoinResult>) -> Unit,
+    ) {
+        val url = "$base/v1/join"
+        val body = JSONObject()
+            .put("host_id", hostId)
+            .put("auth_token", authToken)
+            .put("device_id", deviceId)
+            .put("device_name", deviceName)
+            .toString()
+        executeJoin(url, body, callback)
+    }
+
+    private fun executeJoin(url: String, body: String, callback: (Result<JoinResult>) -> Unit) {
+        val request = Request.Builder()
+            .url(url)
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        okHttp.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, error: IOException) = callback(Result.failure(error))
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use {
+                    if (!it.isSuccessful) {
+                        val errorBody = it.body?.string().orEmpty()
+                        val msg = try {
+                            JSONObject(errorBody).optString("detail", "Error ${it.code}")
+                        } catch (e: Exception) {
+                            "Connection failed (${it.code})"
+                        }
+                        callback(Result.failure(IOException(msg)))
+                        return
+                    }
+                    try {
+                        val sessionJson = JSONObject(it.body?.string().orEmpty())
+                        val sessionId = sessionJson.getString("session_id")
+                        val token = sessionJson.optString("auth_token", "").takeIf { t -> t.isNotBlank() }
+                        val ice = parseIceServers(sessionJson)
+                        callback(Result.success(JoinResult(sessionId, token, ice)))
+                    } catch (error: Exception) {
+                        callback(Result.failure(error))
+                    }
+                }
+            }
+        })
+    }
+
     @Synchronized
     fun connectViewer(sessionId: String, listener: Listener) {
         val httpBase = base.replaceFirst(Regex("^https"), "wss").replaceFirst(Regex("^http"), "ws")
         val url = "$httpBase/v1/sessions/$sessionId?role=viewer"
         val pathAndQuery = URI(url).rawPath + "?" + URI(url).rawQuery
-        val request = Request.Builder()
-            .url(url)
-            .header("Authorization", authorization("GET", pathAndQuery, ""))
-            .build()
+        val requestBuilder = Request.Builder().url(url)
+        if (secret.isNotBlank()) {
+            requestBuilder.header("Authorization", authorization("GET", pathAndQuery, ""))
+        }
+        val request = requestBuilder.build()
         sessionSocket?.cancel()
         sessionSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {

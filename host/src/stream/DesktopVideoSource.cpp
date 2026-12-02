@@ -19,8 +19,8 @@ std::unique_ptr<DesktopVideoSource> DesktopVideoSource::create(
     return result;
 }
 
-void DesktopVideoSource::publish(const CpuFrame& frame) {
-    auto adapted = CapturedFrameAdapter::adapt(frame);
+void DesktopVideoSource::publish(const CpuFrame& frame, std::uint32_t max_width, std::uint32_t max_height) {
+    auto adapted = CapturedFrameAdapter::adapt(frame, max_width, max_height);
     std::lock_guard guard(mutex_);
     if (source_) source_->OnCapturedFrame(std::move(adapted));
 }

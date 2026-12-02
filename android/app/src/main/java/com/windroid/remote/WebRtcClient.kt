@@ -2,6 +2,7 @@ package com.windroid.remote
 
 import android.content.Context
 import org.json.JSONObject
+import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
@@ -13,6 +14,7 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoTrack
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val MAX_PENDING_CANDIDATES = 128
@@ -25,6 +27,9 @@ class WebRtcClient(
     private val onState: (String) -> Unit,
     private val onNetworkStats: (packetsLost: Long, roundTripMs: Double?) -> Unit,
     private val onFailure: (String) -> Unit,
+    private val onControlState: (Boolean) -> Unit = {},
+    private val onDetailedStats: (framesReceived: Long, framesDecoded: Long, framesDropped: Long, decoder: String?, trackEnabled: Boolean, iceState: String, candidateType: String) -> Unit = { _, _, _, _, _, _, _ -> },
+    private val iceServers: List<SignalingClient.IceServerSpec> = emptyList(),
 ) {
     private val appContext = context.applicationContext
     private val closed = AtomicBoolean(false)
@@ -33,6 +38,11 @@ class WebRtcClient(
     private var remoteDescriptionSet = false
     private val pendingCandidates = mutableListOf<IceCandidate>()
     private var remoteVideoTrack: VideoTrack? = null
+    private var reliableChannel: DataChannel? = null
+    private var pointerChannel: DataChannel? = null
+    private var reliableSeq = 0L
+    private var pointerSeq = 0L
+    private var candidateType: String = "Direct"
 
     fun start() {
         if (closed.get() || peerConnection != null) return
@@ -44,9 +54,37 @@ class WebRtcClient(
                 .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglContext, true, true))
                 .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglContext))
                 .createPeerConnectionFactory()
-            val configuration = PeerConnection.RTCConfiguration(emptyList()).apply {
+            val resolvedIceServers = if (iceServers.isNotEmpty()) {
+                iceServers.flatMap { spec ->
+                    spec.urls.map { url ->
+                        val b = PeerConnection.IceServer.builder(url)
+                        if (!spec.username.isNullOrBlank()) b.setUsername(spec.username)
+                        if (!spec.credential.isNullOrBlank()) b.setPassword(spec.credential)
+                        b.createIceServer()
+                    }
+                }
+            } else {
+                listOf(
+                    PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+                    PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
+                        .setUsername("openrelay")
+                        .setPassword("openrelay")
+                        .createIceServer(),
+                    PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443")
+                        .setUsername("openrelay")
+                        .setPassword("openrelay")
+                        .createIceServer(),
+                    PeerConnection.IceServer.builder("turns:openrelay.metered.ca:443?transport=tcp")
+                        .setUsername("openrelay")
+                        .setPassword("openrelay")
+                        .createIceServer(),
+                )
+            }
+            val configuration = PeerConnection.RTCConfiguration(resolvedIceServers).apply {
                 sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+                tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+                candidateNetworkPolicy = PeerConnection.CandidateNetworkPolicy.ALL
             }
             peerConnection = factory!!.createPeerConnection(configuration, observer)
                 ?: error("WebRTC PeerConnection could not be created")
@@ -68,6 +106,50 @@ class WebRtcClient(
                         codec.parameters["apt"]?.toIntOrNull() in h264PayloadTypes)
             }
             transceiver.setCodecPreferences(h264Preferences)
+            (transceiver.receiver.track() as? VideoTrack)?.let(::attachVideo)
+
+            val reliableInit = DataChannel.Init().apply {
+                ordered = true
+            }
+            reliableChannel = peerConnection!!.createDataChannel("input_reliable", reliableInit)
+            reliableChannel?.registerObserver(object : DataChannel.Observer {
+                override fun onBufferedAmountChange(previousAmount: Long) {}
+                override fun onStateChange() {
+                    android.util.Log.i("WinDroidWebRtc", "input_reliable state=${reliableChannel?.state()}")
+                }
+                override fun onMessage(buffer: DataChannel.Buffer) {
+                    try {
+                        val data = ByteArray(buffer.data.remaining())
+                        buffer.data.get(data)
+                        val text = String(data, Charsets.UTF_8)
+                        val json = JSONObject(text)
+                        if (json.optString("type") == com.windroid.protocol.InputProtocol.TYPE_CONTROL) {
+                            val act = json.optString("act")
+                            if (act == com.windroid.protocol.InputProtocol.CONTROL_GRANTED) {
+                                onControlState(true)
+                            } else if (act == com.windroid.protocol.InputProtocol.CONTROL_REVOKED) {
+                                onControlState(false)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        android.util.Log.w("WinDroidWebRtc", "Error parsing data channel message", e)
+                    }
+                }
+            })
+
+            val pointerInit = DataChannel.Init().apply {
+                ordered = false
+                maxRetransmits = 0
+            }
+            pointerChannel = peerConnection!!.createDataChannel("input_pointer", pointerInit)
+            pointerChannel?.registerObserver(object : DataChannel.Observer {
+                override fun onBufferedAmountChange(previousAmount: Long) {}
+                override fun onStateChange() {
+                    android.util.Log.i("WinDroidWebRtc", "input_pointer state=${pointerChannel?.state()}")
+                }
+                override fun onMessage(buffer: DataChannel.Buffer) {}
+            })
+
             onState("Creating offer")
             android.util.Log.i("WinDroidWebRtc", "Creating offer with H.264 preferences count=${h264Preferences.size}...")
             peerConnection!!.createOffer(offerObserver, MediaConstraints())
@@ -109,16 +191,27 @@ class WebRtcClient(
         peerConnection?.getStats { report ->
             var packetsLost = 0L
             var roundTripMs: Double? = null
+            var framesRx = 0L
+            var framesDec = 0L
+            var framesDrop = 0L
+            var decoder: String? = null
             report.statsMap.values.forEach { stat ->
                 val values = stat.members
                 if (stat.type == "inbound-rtp" && values["kind"] == "video") {
                     packetsLost += (values["packetsLost"] as? Number)?.toLong() ?: 0L
+                    framesRx = (values["framesReceived"] as? Number)?.toLong() ?: framesRx
+                    framesDec = (values["framesDecoded"] as? Number)?.toLong() ?: framesDec
+                    framesDrop = (values["framesDropped"] as? Number)?.toLong() ?: framesDrop
+                    decoder = values["decoderImplementation"] as? String ?: decoder
                 }
                 if (stat.type == "candidate-pair" && values["state"] == "succeeded" && values["nominated"] == true) {
                     roundTripMs = (values["currentRoundTripTime"] as? Number)?.toDouble()?.times(1000.0)
                 }
             }
             onNetworkStats(packetsLost, roundTripMs)
+            val trackEnabled = remoteVideoTrack?.enabled() ?: false
+            val iceState = peerConnection?.iceConnectionState()?.name ?: "None"
+            onDetailedStats(framesRx, framesDec, framesDrop, decoder, trackEnabled, iceState, candidateType)
         }
     }
 
@@ -135,9 +228,55 @@ class WebRtcClient(
         onFailure(reason)
     }
 
+    fun sendReliable(message: JSONObject): Boolean {
+        val ch = reliableChannel ?: return false
+        if (ch.state() != DataChannel.State.OPEN) return false
+        if (ch.bufferedAmount() > 64 * 1024) return false
+        return try {
+            synchronized(this) {
+                message.put("seq", ++reliableSeq)
+            }
+            val bytes = message.toString().toByteArray(Charsets.UTF_8)
+            val buf = DataChannel.Buffer(ByteBuffer.wrap(bytes), false)
+            ch.send(buf)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    fun sendPointer(message: JSONObject): Boolean {
+        val ch = pointerChannel ?: return false
+        if (ch.state() != DataChannel.State.OPEN) return false
+        if (ch.bufferedAmount() > 16 * 1024) return false
+        return try {
+            synchronized(this) {
+                message.put("seq", ++pointerSeq)
+            }
+            val bytes = message.toString().toByteArray(Charsets.UTF_8)
+            val buf = DataChannel.Buffer(ByteBuffer.wrap(bytes), false)
+            ch.send(buf)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     private fun releaseResources() {
         synchronized(pendingCandidates) { pendingCandidates.clear() }
-        remoteVideoTrack?.removeSink(renderer)
+        try {
+            reliableChannel?.unregisterObserver()
+            reliableChannel?.close()
+            reliableChannel?.dispose()
+        } catch (_: Exception) {}
+        reliableChannel = null
+        try {
+            pointerChannel?.unregisterObserver()
+            pointerChannel?.close()
+            pointerChannel?.dispose()
+        } catch (_: Exception) {}
+        pointerChannel = null
+        try {
+            remoteVideoTrack?.removeSink(renderer)
+        } catch (_: Exception) {}
         remoteVideoTrack = null
         peerConnection?.close()
         peerConnection?.dispose()
@@ -160,6 +299,12 @@ class WebRtcClient(
                     remoteDescriptionSet = true
                     pendingCandidates.forEach(pc::addIceCandidate)
                     pendingCandidates.clear()
+                }
+                pc.transceivers.forEach { t ->
+                    (t.receiver.track() as? VideoTrack)?.let(::attachVideo)
+                }
+                pc.receivers.forEach { r ->
+                    (r.track() as? VideoTrack)?.let(::attachVideo)
                 }
             }
             override fun onSetFailure(error: String?) {
@@ -200,23 +345,33 @@ class WebRtcClient(
     private val observer = object : PeerConnection.Observer {
         override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-            onState(
-                when (state) {
-                    PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED -> "Connected"
-                    PeerConnection.IceConnectionState.CHECKING -> "Connecting"
-                    PeerConnection.IceConnectionState.DISCONNECTED -> "Connection interrupted"
-                    PeerConnection.IceConnectionState.FAILED -> {
-                        fail("ICE connection failed")
-                        "Connection failed"
-                    }
-                    PeerConnection.IceConnectionState.CLOSED -> "Disconnected"
-                    else -> state.name
-                },
-            )
+            android.util.Log.i("WinDroidWebRtc", "onIceConnectionChange: $state")
+            when (state) {
+                PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED -> onState("Connected")
+                PeerConnection.IceConnectionState.CHECKING -> onState("Connecting")
+                PeerConnection.IceConnectionState.DISCONNECTED -> {
+                    onState("Connection interrupted — Attempting reconnect")
+                    peerConnection?.restartIce()
+                }
+                PeerConnection.IceConnectionState.FAILED -> {
+                    onState("Reconnecting via ICE relay...")
+                    peerConnection?.restartIce()
+                }
+                PeerConnection.IceConnectionState.CLOSED -> onState("Disconnected")
+                else -> onState(state.name)
+            }
         }
         override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
         override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) = Unit
         override fun onIceCandidate(candidate: IceCandidate) {
+            val candidateStr = candidate.sdp
+            if (candidateStr.contains("typ relay", ignoreCase = true)) {
+                candidateType = "Relay (TURN)"
+            } else if (candidateStr.contains("typ srflx", ignoreCase = true) && candidateType != "Relay (TURN)") {
+                candidateType = "STUN (srflx)"
+            } else if (candidateStr.contains("typ host", ignoreCase = true) && candidateType == "Direct") {
+                candidateType = "Direct (Host)"
+            }
             signaling.send(
                 JSONObject()
                     .put("type", "ice_candidate")
@@ -242,9 +397,15 @@ class WebRtcClient(
     }
 
     private fun attachVideo(track: VideoTrack) {
+        android.util.Log.i("WinDroidWebRtc", "attachVideo: trackId=${track.id()} state=${track.state()} enabled=${track.enabled()}")
+        if (remoteVideoTrack == track) return
+        android.util.Log.i("WinDroidWebRtc", "Attaching new remote video track: ${track.id()}")
         remoteVideoTrack?.removeSink(renderer)
+        remoteVideoTrack?.removeSink(renderer.view)
         remoteVideoTrack = track
+        track.setEnabled(true)
         track.addSink(renderer)
+        track.addSink(renderer.view)
         onState("Receiving video")
     }
 }

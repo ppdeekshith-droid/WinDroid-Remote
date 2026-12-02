@@ -1,12 +1,14 @@
 #include "host_window.h"
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QIcon>
 #include <cstdio>
 #include <exception>
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("WinDroid Remote"));
-    app.setApplicationVersion(QStringLiteral("0.2.0"));
+    app.setApplicationVersion(QStringLiteral("0.3.0"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/host/resources/windroid.png")));
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Capture starts only with Start or an explicit diagnostic test."));
     parser.addHelpOption(); parser.addVersionOption();
@@ -17,6 +19,10 @@ int main(int argc, char* argv[]) {
     parser.addOption({"shutdown-test", "Close automatically without capture."});
     parser.addOption({"exercise-cycles", "Start/stop cycles during capture test.", "N", "1"});
     parser.addOption({"switch-monitor", "Switch monitors between diagnostic cycles."});
+    parser.addOption({"signaling-url", "Signaling HTTPS URL.", "url"});
+    parser.addOption({"device-id", "Host device identifier (6-digit ID).", "id"});
+    parser.addOption({"pin", "Host connection PIN (6-digit PIN).", "pin"});
+    parser.addOption({"signaling-secret", "Shared signaling secret.", "secret"});
     parser.process(app);
     windroid::HostOptions options;
     bool valid = true;
@@ -30,9 +36,11 @@ int main(int argc, char* argv[]) {
     if (parser.isSet("capture-test-seconds")) options.capture_test_seconds = number("capture-test-seconds", 1, 86400);
     options.shutdown_test = parser.isSet("shutdown-test");
     options.switch_monitor = parser.isSet("switch-monitor");
-    options.signaling_url = qEnvironmentVariable("WD_SIGNALING_URL");
-    options.device_id = qEnvironmentVariable("WD_DEVICE_ID");
-    options.signaling_secret = qEnvironmentVariable("WD_SIGNALING_SECRET");
+    options.signaling_url = parser.isSet("signaling-url") ? parser.value("signaling-url") : qEnvironmentVariable("WD_SIGNALING_URL");
+    if (options.signaling_url.isEmpty()) options.signaling_url = QStringLiteral("https://127.0.0.1:8765");
+    options.device_id = parser.isSet("device-id") ? parser.value("device-id") : qEnvironmentVariable("WD_DEVICE_ID");
+    options.pin = parser.isSet("pin") ? parser.value("pin") : qEnvironmentVariable("WD_PIN");
+    options.signaling_secret = parser.isSet("signaling-secret") ? parser.value("signaling-secret") : qEnvironmentVariable("WD_SIGNALING_SECRET");
     options.diagnostics_path = parser.value("diagnostics");
     options.screenshot_path = parser.value("screenshot");
     if (!valid || (options.shutdown_test && options.capture_test_seconds) ||

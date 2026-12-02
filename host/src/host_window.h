@@ -11,6 +11,7 @@ struct HostOptions {
     bool shutdown_test{};
     QString signaling_url;
     QString device_id;
+    QString pin;
     QString signaling_secret;
     QString diagnostics_path;
     QString screenshot_path;

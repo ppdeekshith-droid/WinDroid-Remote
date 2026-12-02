@@ -1,0 +1,8 @@
+{
+  "version": "0.3.0",
+  "android_version_code": 1,
+  "notes": "Standalone PC exe & Android APK with unified WinDroid Remote logo and auto-update support.",
+  "windows_url": "https://github.com/ppdeekshith-droid/WinDroid-Remote/releases/latest/download/WinDroidRemote.exe",
+  "android_url": "https://github.com/ppdeekshith-droid/WinDroid-Remote/releases/latest/download/WinDroidRemote.apk",
+  "repo_url": "https://github.com/ppdeekshith-droid/WinDroid-Remote"
+}

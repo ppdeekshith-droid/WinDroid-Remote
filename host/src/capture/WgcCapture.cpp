@@ -121,6 +121,9 @@ HRESULT WgcCapture::startTarget(HMONITOR monitor, HWND window) noexcept {
         s->device = D3D11Device::create();
         s->metrics.adapterDescription = s->device->adapterDescription();
         auto interop = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        if (!monitor && !window) {
+            monitor = MonitorFromWindow(nullptr, MONITOR_DEFAULTTOPRIMARY);
+        }
         if (monitor) winrt::check_hresult(interop->CreateForMonitor(monitor,
             winrt::guid_of<GraphicsCaptureItem>(), winrt::put_abi(s->item)));
         else winrt::check_hresult(interop->CreateForWindow(window,

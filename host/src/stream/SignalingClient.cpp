@@ -1,5 +1,6 @@
 #include "SignalingClient.h"
 
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <windows.h>
@@ -147,6 +148,127 @@ struct WinHandle {
     WinHandle& operator=(const WinHandle&) = delete;
     HINTERNET get() const { return value; }
 };
+
+bool postPairRequest(const std::string& base_url, const std::string& host_id, const std::string& pin,
+                    std::vector<WebRtcPeerManager::IceServerConfig>* out_ice_servers = nullptr) {
+    if (base_url.empty() || host_id.empty() || pin.empty()) return false;
+    URL_COMPONENTS components{};
+    components.dwStructSize = sizeof(components);
+    components.dwSchemeLength = components.dwHostNameLength = components.dwUrlPathLength = components.dwExtraInfoLength = static_cast<DWORD>(-1);
+    const auto url = widen(base_url + "/v1/pair");
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &components)) return false;
+    const std::wstring host(components.lpszHostName, components.dwHostNameLength);
+    const std::wstring path(components.lpszUrlPath, components.dwUrlPathLength);
+
+    WinHandle session(WinHttpOpen(L"WinDroidRemote/0.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session.get()) return false;
+    WinHttpSetTimeouts(session.get(), 2000, 2000, 2000, 2000);
+    WinHandle connection(WinHttpConnect(session.get(), host.c_str(), components.nPort, 0));
+    if (!connection.get()) return false;
+
+    DWORD flags = (components.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    WinHandle request(WinHttpOpenRequest(connection.get(), L"POST", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+    if (!request.get()) return false;
+
+    if (flags & WINHTTP_FLAG_SECURE) {
+        DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                          SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+        WinHttpSetOption(request.get(), WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+    }
+
+    std::wstring headers = L"Content-Type: application/json\r\n";
+    std::string json_body = "{\"host_id\":\"" + host_id + "\",\"pin\":\"" + pin + "\"}";
+
+    if (!WinHttpSendRequest(request.get(), headers.c_str(), static_cast<DWORD>(headers.size()),
+                            const_cast<char*>(json_body.data()), static_cast<DWORD>(json_body.size()),
+                            static_cast<DWORD>(json_body.size()), 0)) {
+        const auto err = GetLastError();
+        std::fprintf(stderr, "[postPairRequest] WinHttpSendRequest failed with error: %lu\n", err);
+        std::fflush(stderr);
+        return false;
+    }
+    if (!WinHttpReceiveResponse(request.get(), nullptr)) {
+        const auto err = GetLastError();
+        std::fprintf(stderr, "[postPairRequest] WinHttpReceiveResponse failed with error: %lu\n", err);
+        std::fflush(stderr);
+        return false;
+    }
+    DWORD status = 0, size = sizeof(status);
+    WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+    std::fprintf(stderr, "[postPairRequest] status: %lu for host %s\n", status, host_id.c_str());
+    std::fflush(stderr);
+    if (out_ice_servers && (status == 200 || status == 201)) {
+        DWORD available = 0;
+        QByteArray response_bytes;
+        while (WinHttpQueryDataAvailable(request.get(), &available) && available > 0) {
+            QByteArray chunk(static_cast<int>(available), 0);
+            DWORD downloaded = 0;
+            if (WinHttpReadData(request.get(), chunk.data(), available, &downloaded)) {
+                chunk.resize(static_cast<int>(downloaded));
+                response_bytes.append(chunk);
+            } else {
+                break;
+            }
+        }
+        QJsonParseError parse_err{};
+        auto doc = QJsonDocument::fromJson(response_bytes, &parse_err);
+        if (parse_err.error == QJsonParseError::NoError && doc.isObject()) {
+            QJsonArray servers = doc.object().value("ice_servers").toArray();
+            out_ice_servers->clear();
+            for (const auto& item : servers) {
+                QJsonObject obj = item.toObject();
+                QJsonArray urls = obj.value("urls").toArray();
+                QString user = obj.value("username").toString();
+                QString pass = obj.value("credential").toString();
+                for (const auto& u : urls) {
+                    out_ice_servers->push_back({
+                        u.toString().toStdString(),
+                        user.toStdString(),
+                        pass.toStdString()
+                    });
+                }
+            }
+        }
+    }
+    return status == 200 || status == 201;
+}
+
+bool postRevokeRequest(const std::string& base_url, const std::string& host_id, const std::string& target_device_id) {
+    if (base_url.empty() || host_id.empty() || target_device_id.empty()) return false;
+    URL_COMPONENTS components{};
+    components.dwStructSize = sizeof(components);
+    components.dwSchemeLength = components.dwHostNameLength = components.dwUrlPathLength = components.dwExtraInfoLength = static_cast<DWORD>(-1);
+    const auto url = widen(base_url + "/v1/hosts/" + host_id + "/devices/" + target_device_id + "/revoke");
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &components)) return false;
+    const std::wstring host(components.lpszHostName, components.dwHostNameLength);
+    const std::wstring path(components.lpszUrlPath, components.dwUrlPathLength);
+
+    WinHandle session(WinHttpOpen(L"WinDroidRemote/0.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session.get()) return false;
+    WinHttpSetTimeouts(session.get(), 2000, 2000, 2000, 2000);
+    WinHandle connection(WinHttpConnect(session.get(), host.c_str(), components.nPort, 0));
+    if (!connection.get()) return false;
+
+    DWORD flags = (components.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    WinHandle request(WinHttpOpenRequest(connection.get(), L"POST", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+    if (!request.get()) return false;
+
+    if (flags & WINHTTP_FLAG_SECURE) {
+        DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                          SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+        WinHttpSetOption(request.get(), WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+    }
+
+    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) {
+        return false;
+    }
+    DWORD status = 0, size = sizeof(status);
+    WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+    return status == 200;
+}
 }
 
 class SignalingClient::WebSocket final {
@@ -190,11 +312,16 @@ public:
     }
 
     void close() noexcept {
+        const auto s = socket_.load();
+        if (s) {
+            WinHttpWebSocketClose(s, WINHTTP_WEB_SOCKET_ABORTED_CLOSE_STATUS, nullptr, 0);
+            WinHttpWebSocketShutdown(s, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+        }
         std::lock_guard guard(send_mutex_);
-        if (const auto socket = socket_.exchange(nullptr)) WinHttpCloseHandle(socket);
+        if (session_) { WinHttpCloseHandle(session_); session_ = nullptr; }
+        if (const auto sock = socket_.exchange(nullptr)) WinHttpCloseHandle(sock);
         if (request_) { WinHttpCloseHandle(request_); request_ = nullptr; }
         if (connection_) { WinHttpCloseHandle(connection_); connection_ = nullptr; }
-        if (session_) { WinHttpCloseHandle(session_); session_ = nullptr; }
     }
 private:
     std::mutex send_mutex_;
@@ -202,17 +329,58 @@ private:
     std::atomic<HINTERNET> socket_{};
 };
 
-SignalingClient::SignalingClient(std::string base_url, std::string device_id, std::string secret)
+SignalingClient::SignalingClient(std::string base_url, std::string device_id, std::string pin, std::string secret)
     : base_url_([&base_url] {
           while (!base_url.empty() && base_url.back() == '/') base_url.pop_back();
           return std::move(base_url);
-      }()), device_id_(std::move(device_id)), secret_(std::move(secret)) {
+      }()), device_id_(std::move(device_id)), pin_(std::move(pin)), secret_(std::move(secret)) {
     if (base_url_.rfind("https://", 0) != 0 || base_url_.find_first_of("\r\n") != std::string::npos)
         throw std::invalid_argument("Signaling server must use an HTTPS URL");
     if (device_id_.empty() || device_id_.size() > 64 ||
         device_id_.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos)
         throw std::invalid_argument("Invalid Windows host identifier");
-    if (secret_.size() < 32) throw std::invalid_argument("WD_SIGNALING_SECRET must contain at least 32 bytes");
+    input_controller_ = std::make_shared<InputController>();
+    if (!pin_.empty()) {
+        postPairRequest(base_url_, device_id_, pin_);
+    }
+}
+
+void SignalingClient::updatePairing(const std::string& new_id, const std::string& new_pin) {
+    std::shared_ptr<WebSocket> socket;
+    {
+        std::lock_guard guard(mutex_);
+        device_id_ = new_id;
+        pin_ = new_pin;
+        socket = control_socket_;
+    }
+    postPairRequest(base_url_, new_id, new_pin);
+    if (socket) {
+        socket->close();
+    }
+}
+
+std::string SignalingClient::deviceId() const {
+    std::lock_guard guard(mutex_);
+    return device_id_;
+}
+
+std::string SignalingClient::pin() const {
+    std::lock_guard guard(mutex_);
+    return pin_;
+}
+
+std::shared_ptr<InputController> SignalingClient::inputController() const noexcept {
+    return input_controller_;
+}
+
+bool SignalingClient::sendReliableInputMessage(const std::string& text) {
+    std::shared_ptr<WebRtcPeerManager> peer;
+    {
+        std::lock_guard guard(mutex_);
+        peer = peer_;
+    }
+    if (peer) return peer->sendReliable(text);
+    return false;
 }
 
 SignalingClient::~SignalingClient() { stop(); }
@@ -251,10 +419,19 @@ bool SignalingClient::approveSession(const QString& session_id, bool approved) {
     return true;
 }
 
-void SignalingClient::publish(const CpuFrame& frame) {
+bool SignalingClient::revokeDevice(const std::string& target_device_id) {
+    std::string host_id;
+    {
+        std::lock_guard guard(mutex_);
+        host_id = device_id_;
+    }
+    return postRevokeRequest(base_url_, host_id, target_device_id);
+}
+
+void SignalingClient::publish(const CpuFrame& frame, std::uint32_t max_width, std::uint32_t max_height) {
     std::shared_ptr<WebRtcPeerManager> peer;
     { std::lock_guard guard(mutex_); peer = peer_; }
-    if (peer) peer->publish(frame);
+    if (peer) peer->publish(frame, max_width, max_height);
 }
 
 bool SignalingClient::streaming() const {
@@ -289,9 +466,8 @@ std::shared_ptr<SignalingClient::WebSocket> SignalingClient::connectWebSocket(co
     components.dwSchemeLength = components.dwHostNameLength = components.dwUrlPathLength =
         components.dwExtraInfoLength = static_cast<DWORD>(-1);
     const auto url = widen(base_url_ + path);
-    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &components) ||
-        components.nScheme != INTERNET_SCHEME_HTTPS)
-        throw std::runtime_error("Invalid HTTPS signaling endpoint");
+    if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &components))
+        throw std::runtime_error("Invalid signaling endpoint URL");
     const std::wstring host(components.lpszHostName, components.dwHostNameLength);
     std::wstring target(components.lpszUrlPath, components.dwUrlPathLength);
     if (components.dwExtraInfoLength) target.append(components.lpszExtraInfo, components.dwExtraInfoLength);
@@ -299,27 +475,58 @@ std::shared_ptr<SignalingClient::WebSocket> SignalingClient::connectWebSocket(co
     WinHandle session(WinHttpOpen(L"WinDroidRemote/0.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session.get()) throw std::runtime_error("WinHTTP session creation failed");
-    WinHttpSetTimeouts(session.get(), 10000, 10000, 10000, 10000);
+    WinHttpSetTimeouts(session.get(), 2000, 2000, 2000, 2000);
     WinHandle connection(WinHttpConnect(session.get(), host.c_str(), components.nPort, 0));
     if (!connection.get()) throw std::runtime_error("Signaling server connection failed");
+
+    DWORD flags = (components.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
     WinHandle request(WinHttpOpenRequest(connection.get(), L"GET", target.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
     if (!request.get()) throw std::runtime_error("Signaling WebSocket request creation failed");
+
+    if (flags & WINHTTP_FLAG_SECURE) {
+        DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                          SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+        WinHttpSetOption(request.get(), WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+    }
+
     if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0))
         throw std::runtime_error("WebSocket upgrade is unavailable");
-    const std::string path_and_query = narrow(target);
-    const auto auth = widen("Authorization: " + authorization(secret_, device_id_, path_and_query) + "\r\n");
-    if (!WinHttpAddRequestHeaders(request.get(), auth.c_str(), static_cast<DWORD>(auth.size()),
-                                  WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE) ||
-        !WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request.get(), nullptr))
-        throw std::runtime_error("Signaling WebSocket authentication failed");
+
+    if (!secret_.empty()) {
+        const std::string path_and_query = narrow(target);
+        std::string current_dev_id;
+        {
+            std::lock_guard guard(mutex_);
+            current_dev_id = device_id_;
+        }
+        const auto auth = widen("Authorization: " + authorization(secret_, current_dev_id, path_and_query) + "\r\n");
+        WinHttpAddRequestHeaders(request.get(), auth.c_str(), static_cast<DWORD>(auth.size()),
+                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
+
+    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        const auto err = GetLastError();
+        std::fprintf(stderr, "[connectWebSocket] WinHttpSendRequest failed: %lu\n", err);
+        std::fflush(stderr);
+        throw std::runtime_error("Signaling WebSocket upgrade request failed (send): " + std::to_string(err));
+    }
+    if (!WinHttpReceiveResponse(request.get(), nullptr)) {
+        const auto err = GetLastError();
+        std::fprintf(stderr, "[connectWebSocket] WinHttpReceiveResponse failed: %lu\n", err);
+        std::fflush(stderr);
+        throw std::runtime_error("Signaling WebSocket upgrade request failed (recv): " + std::to_string(err));
+    }
+
     DWORD status{}, status_size = sizeof(status);
     if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX) ||
-        status != HTTP_STATUS_SWITCH_PROTOCOLS)
-        throw std::runtime_error("Signaling server rejected the authenticated WebSocket upgrade");
+        status != HTTP_STATUS_SWITCH_PROTOCOLS) {
+        std::fprintf(stderr, "[connectWebSocket] Server returned HTTP %lu (expected 101)\n", status);
+        std::fflush(stderr);
+        throw std::runtime_error("Signaling server rejected the WebSocket upgrade");
+    }
     HINTERNET raw_socket = WinHttpWebSocketCompleteUpgrade(request.get(), 0);
     if (!raw_socket) throw std::runtime_error("Signaling WebSocket upgrade failed");
     auto result = std::make_shared<WebSocket>(session.get(), connection.get(), request.get(), raw_socket);
@@ -331,6 +538,8 @@ std::shared_ptr<SignalingClient::WebSocket> SignalingClient::connectWebSocket(co
 
 void SignalingClient::processControlMessage(const QJsonObject& message) {
     const auto type = message.value("type").toString();
+    std::fprintf(stderr, "[processControlMessage] message type: %s\n", type.toUtf8().constData());
+    std::fflush(stderr);
     if (type == "session.requested") {
         std::lock_guard guard(mutex_);
         if (requests_.size() < 32) {
@@ -344,6 +553,10 @@ void SignalingClient::processControlMessage(const QJsonObject& message) {
         const auto session_id = message.value("session_id").toString().toStdString();
         if (session_id.empty()) return;
         if (stopping_) return;
+        {
+            std::lock_guard guard(mutex_);
+            requests_.push_back(message);
+        }
         std::shared_ptr<WebSocket> old_media;
         {
             std::lock_guard guard(mutex_);
@@ -352,7 +565,7 @@ void SignalingClient::processControlMessage(const QJsonObject& message) {
             active_session_ = session_id;
         }
         if (old_media) old_media->close();
-        setError(QStringLiteral("Host approval accepted; starting WebRTC media connection"));
+        setError(QStringLiteral("Host session approved; starting WebRTC media connection"));
         std::lock_guard thread_guard(thread_mutex_);
         if (media_thread_.joinable()) media_thread_.join();
         media_thread_ = std::thread([this, session_id] { mediaLoop(session_id); });
@@ -364,22 +577,61 @@ void SignalingClient::processControlMessage(const QJsonObject& message) {
 }
 
 void SignalingClient::controlLoop() noexcept {
-    try {
-        const auto path = "/v1/hosts/" + device_id_;
-        auto socket = connectWebSocket(path);
-        { std::lock_guard guard(mutex_); control_socket_ = socket; }
-        while (!stopping_) {
-            QJsonObject message;
-            if (!socket->receive(message)) {
-                if (!stopping_)
-                    setError(QStringLiteral("Control signaling closed or returned an invalid message"));
-                break;
+    while (!stopping_) {
+        try {
+            std::string cur_id, cur_pin;
+            {
+                std::lock_guard guard(mutex_);
+                cur_id = device_id_;
+                cur_pin = pin_;
             }
-            processControlMessage(message);
+            std::vector<WebRtcPeerManager::IceServerConfig> parsed_servers;
+            if (!cur_pin.empty()) {
+                if (postPairRequest(base_url_, cur_id, cur_pin, &parsed_servers) && !parsed_servers.empty()) {
+                    std::lock_guard guard(mutex_);
+                    dynamic_ice_servers_ = std::move(parsed_servers);
+                }
+            }
+            const auto path = "/v1/hosts/" + cur_id;
+            auto socket = connectWebSocket(path);
+            { std::lock_guard guard(mutex_); control_socket_ = socket; }
+            std::atomic<bool> loop_active{true};
+            std::condition_variable heartbeat_cv;
+            std::mutex heartbeat_mutex;
+            std::thread heartbeat_thread([socket, &loop_active, &heartbeat_cv, &heartbeat_mutex, this] {
+                std::int64_t seq = 0;
+                while (loop_active && !stopping_) {
+                    std::unique_lock lock(heartbeat_mutex);
+                    if (heartbeat_cv.wait_for(lock, std::chrono::seconds(5), [&] { return !loop_active || stopping_.load(); })) {
+                        break;
+                    }
+                    QJsonObject hb{{"type", "heartbeat"}, {"sequence", static_cast<qint64>(++seq)}};
+                    if (!socket->send(hb)) break;
+                }
+            });
+            while (!stopping_) {
+                QJsonObject message;
+                if (!socket->receive(message)) {
+                    if (!stopping_)
+                        setError(QStringLiteral("Control signaling closed or returned an invalid message"));
+                    break;
+                }
+                processControlMessage(message);
+            }
+            loop_active = false;
+            heartbeat_cv.notify_all();
+            if (heartbeat_thread.joinable()) heartbeat_thread.join();
+            socket->close();
+            { std::lock_guard guard(mutex_); control_socket_.reset(); }
+        } catch (const std::exception& exception) {
+            std::fprintf(stderr, "[SignalingClient controlLoop Exception] %s\n", exception.what());
+            std::fflush(stderr);
+            if (!stopping_) setError(QString::fromUtf8(exception.what()));
         }
-        socket->close();
-    } catch (const std::exception& exception) {
-        if (!stopping_) setError(QString::fromUtf8(exception.what()));
+        if (!stopping_) {
+            std::unique_lock lock(loop_cv_mutex_);
+            loop_cv_.wait_for(lock, std::chrono::milliseconds(1000), [this] { return stopping_.load(); });
+        }
     }
 }
 
@@ -388,14 +640,33 @@ void SignalingClient::mediaLoop(std::string session_id) noexcept {
     std::shared_ptr<WebSocket> socket;
     try {
         if (stopping_) return;
+        std::fprintf(stderr, "[mediaLoop] Connecting session socket for %s\n", session_id.c_str());
+        std::fflush(stderr);
         const auto path = "/v1/sessions/" + session_id + "?role=host";
         socket = connectWebSocket(path);
+        std::fprintf(stderr, "[mediaLoop] Connected session socket successfully\n");
+        std::fflush(stderr);
         if (stopping_) { socket->close(); return; }
         { std::lock_guard guard(mutex_); media_socket_ = socket; }
+        std::string current_id;
+        {
+            std::lock_guard guard(mutex_);
+            current_id = device_id_;
+        }
+        if (input_controller_) {
+            input_controller_->sessionManager().setSession(session_id, current_id);
+            input_controller_->sessionManager().authorizePendingSession(session_id);
+            input_controller_->sessionManager().authorizeInput(session_id);
+        }
         peer = std::make_shared<WebRtcPeerManager>();
+        if (input_controller_) {
+            peer->setInputController(input_controller_);
+        }
         WebRtcPeerManager::Callbacks callbacks;
         const std::weak_ptr<WebSocket> media_socket = socket;
         callbacks.answer = [media_socket](const std::string& sdp) {
+            std::fprintf(stderr, "[mediaLoop] Generated answer SDP length: %zu\n", sdp.size());
+            std::fflush(stderr);
             const auto current = media_socket.lock();
             if (current) current->send(QJsonObject{{"type", "answer"}, {"sdp", QString::fromStdString(sdp)}});
         };
@@ -411,7 +682,12 @@ void SignalingClient::mediaLoop(std::string session_id) noexcept {
                     current->send(QJsonObject{{"type", "disconnect"}, {"reason", "webrtc_failed"}});
             }
         };
-        peer->start(std::move(callbacks));
+        std::vector<WebRtcPeerManager::IceServerConfig> dynamic_ice;
+        {
+            std::lock_guard guard(mutex_);
+            dynamic_ice = dynamic_ice_servers_;
+        }
+        peer->start(std::move(callbacks), dynamic_ice);
         { std::lock_guard guard(mutex_); peer_ = peer; }
 
         bool received_initial = false;
@@ -421,6 +697,8 @@ void SignalingClient::mediaLoop(std::string session_id) noexcept {
             const auto type = message.value("type").toString();
             if (!received_initial && type == "session.approved") { received_initial = true; continue; }
             if (type == "offer") {
+                std::fprintf(stderr, "[mediaLoop] Received offer from viewer, calling acceptOffer\n");
+                std::fflush(stderr);
                 peer->acceptOffer(message.value("sdp").toString().toStdString());
             } else if (type == "ice_candidate") {
                 peer->addIceCandidate(message.value("candidate").toString().toStdString(),
@@ -433,10 +711,13 @@ void SignalingClient::mediaLoop(std::string session_id) noexcept {
             }
         }
     } catch (const std::exception& exception) {
+        std::fprintf(stderr, "[mediaLoop Exception] %s\n", exception.what());
+        std::fflush(stderr);
         if (!stopping_) setError(QString::fromUtf8(exception.what()));
     }
     if (peer) peer->close();
     if (socket) socket->close();
+    if (input_controller_) input_controller_->sessionManager().clearSession();
     {
         std::lock_guard guard(mutex_);
         if (peer_ == peer) peer_.reset();
@@ -447,6 +728,10 @@ void SignalingClient::mediaLoop(std::string session_id) noexcept {
 
 void SignalingClient::stop() noexcept {
     if (stopping_.exchange(true)) return;
+    {
+        std::lock_guard guard(loop_cv_mutex_);
+        loop_cv_.notify_all();
+    }
     std::shared_ptr<WebSocket> control, media;
     std::shared_ptr<WebRtcPeerManager> peer;
     {
